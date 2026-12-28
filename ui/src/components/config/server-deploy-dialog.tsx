@@ -750,7 +750,9 @@ export function ServerDeployDialog({
   return (
     <Dialog open={open} onOpenChange={close}>
       <DialogContent
-        className="max-w-5xl"
+        // 这个表单比主窗口还高（远程模式字段最多），必须自己限高再做内滚动：
+        // 头 + 底栏固定、中间主体区滚动，否则底部按钮会被挤出可视区。
+        className="max-w-5xl max-h-[calc(100vh-2rem)] grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden"
         onEscapeKeyDown={(event) => busy && event.preventDefault()}
         onPointerDownOutside={(event) => busy && event.preventDefault()}
       >
@@ -766,7 +768,7 @@ export function ServerDeployDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="grid gap-4 md:grid-cols-[285px_minmax(0,1fr)]">
+        <div className="grid min-h-0 gap-4 overflow-y-auto pr-1 md:grid-cols-[285px_minmax(0,1fr)]">
           <div className="space-y-4 rounded-lg border border-border bg-secondary/25 p-3">
             <div className="grid grid-cols-2 gap-2">
               <Button
