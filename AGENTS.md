@@ -105,7 +105,7 @@ node scripts/release-channel.mjs pin-legacy --tag v0.1.28  # 回滚：把 Latest
    `cargo fmt --check` + `clippy --all-targets -- -D warnings`。所以**动手写/改过 Rust 之后，
    先单独跑这两条再做门禁**，否则会「本地 12 分钟全绿、CI 一上来就红」——
    2026-10-11 发 v0.4.5 时就是这么白跑了一轮。
-3. `pwsh -File scripts/package.ps1 -SkipBuild -SignKey .keys/update-key.pem -KeyId evejs-release-2026-09-28`
+3. `pwsh -File scripts/package.ps1 -SkipBuild -SignKey .keys/update-key.pem -KeyId evejs-release-2026-12-28`
    ⚠️ parity 的通道基线 `tests/parity/fixtures/channels/tauri-baseline.json` 里记着
    `app:info.version` / `update:state.currentVersion`，而那份 dump 是**跑已构建的 exe** 得出的。
    所以提完版本号必然要经历「构建一次 → `node tests/parity/diff.mjs --update` → 再构建一次」：

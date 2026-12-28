@@ -6,6 +6,9 @@
  *   src-tauri/tauri.conf.json  "version": "0.2.0"
  *   src-tauri/Cargo.toml       version = "0.2.0"（[package] 段）
  *
+ * 允许 semver 预发布后缀（`0.9.9-f01`）：补丁版沿用原版本号 + fix 序号，
+ * 但四份清单里写的仍是**同一个字符串**，别在这里做任何归一化。
+ *
  * 用法：
  *   node scripts/sync-version.mjs            # 同步
  *   node scripts/sync-version.mjs --check     # 门禁：三处必须一致（不一致退出码 1）
@@ -20,7 +23,7 @@ const CONF = path.join(ROOT, "src-tauri", "tauri.conf.json");
 const CARGO = path.join(ROOT, "src-tauri", "Cargo.toml");
 const CHECK = process.argv.includes("--check");
 const setIndex = process.argv.indexOf("--set");
-const VERSION_RE = /^\d+\.\d+\.\d+$/;
+const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$/;
 
 const pkg = JSON.parse(fs.readFileSync(PKG, "utf8"));
 if (setIndex >= 0) {

@@ -14,7 +14,7 @@
  *
  * 用法：
  *   node scripts/make-manifest.mjs --asset artifacts/EvEJSLauncher.exe \
- *     --url-base https://github.com/diguo520/EVEjs-launcher/releases/download/v0.2.0 \
+ *     --url-base https://github.com/tinker-orz/EVEjs-launcher/releases/download/v0.2.0 \
  *     --out artifacts/update-manifest.json
  *
  * `--changelog` 省略时自动读 `release-notes/v<version>.json`；读不到就不写 changelog 键。
@@ -38,7 +38,7 @@ if (!ASSET || !fs.existsSync(ASSET)) {
 }
 const version = value("--version", JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version);
 const fileName = path.basename(ASSET);
-const urlBase = (value("--url-base", "https://github.com/diguo520/EVEjs-launcher/releases/download/v" + version)).replace(/\/+$/, "");
+const urlBase = (value("--url-base", "https://github.com/tinker-orz/EVEjs-launcher/releases/download/v" + version)).replace(/\/+$/, "");
 const OUT = value("--out", path.join(ROOT, "artifacts", "update-manifest.json"));
 const channel = value("--channel", "stable");
 const minimumVersion = value("--min-version", "");

@@ -1,0 +1,33 @@
+{
+  "version": "0.9.9-f01",
+  "changelog": {
+    "zh": [
+      {
+        "type": "fix",
+        "text": "远程 Linux 部署在 OpenSSH 10.x 服务端上一直提示「无法读取远程主机密钥」：Windows 自带 ssh-keyscan 的算法表会选中服务端首选、而本地没实现的密钥交换方法，握手在拿到密钥前就断了。现在 keyscan 只回 banner 时自动改用 ssh 直连探测，并把记录按主机与端口精确筛出"
+      },
+      {
+        "type": "fix",
+        "text": "部署服务端弹窗比主窗口还高、底部按钮被裁掉看不全：弹窗改为最高到窗口高度减 32px，标题与底部按钮固定，只有中间的参数与进度区滚动"
+      },
+      {
+        "type": "fix",
+        "text": "更新签名密钥轮换为 evejs-release-2026-12-28。这一版需要手动安装一次（旧版内置的是上一把公钥，验签本版清单会失败），装完之后的自动更新恢复正常"
+      }
+    ],
+    "en": [
+      {
+        "type": "fix",
+        "text": "Remote Linux deploy kept failing with \"cannot read the remote host key\" against OpenSSH 10.x servers: the Windows ssh-keyscan picks the KEX method the server prefers first but does not implement it, so the handshake dies before any key is exchanged. When keyscan returns only banner lines we now fall back to a plain ssh probe and filter the recorded keys by host and port"
+      },
+      {
+        "type": "fix",
+        "text": "The server deploy dialog grew taller than the main window and cut off the footer buttons: the dialog is now capped at the window height minus 32px, header and footer stay pinned and only the middle parameter/progress area scrolls"
+      },
+      {
+        "type": "fix",
+        "text": "Update signing key rotated to evejs-release-2026-12-28. This build needs one manual install because older versions carry the previous public key and will reject this manifest; automatic updates resume after that"
+      }
+    ]
+  }
+}

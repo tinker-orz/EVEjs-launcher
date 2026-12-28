@@ -34,7 +34,7 @@ use tauri::{AppHandle, Emitter, Manager};
 /// 发布后用 `node scripts/release-channel.mjs publish` 把新清单推到 `stable` release，
 /// 而 `releases/latest` 由 `node scripts/release-channel.mjs pin-legacy` 钉在旧 Electron 通道。
 pub const DEFAULT_MANIFEST_URL: &str =
-    "https://github.com/diguo520/EVEjs-launcher/releases/download/stable/update-manifest.json";
+    "https://github.com/tinker-orz/EVEjs-launcher/releases/download/stable/update-manifest.json";
 
 /// GitHub Release 的备用镜像前缀（官方地址永远排第一，按顺序回退）。
 ///
@@ -119,7 +119,7 @@ const CHUNK: usize = 64 * 1024;
 /// 内置维护者公钥（base64 raw Ed25519，32 字节）。
 ///
 /// **空串 = 尚未配置 → 一律拒绝更新**（fail closed，A1）。当前已配置
-/// `evejs-release-2026-09-28`：私钥 `.keys/update-key.pem`（已 gitignore）由维护者离线保管，
+/// `evejs-release-2026-12-28`：私钥 `.keys/update-key.pem`（已 gitignore）由维护者离线保管，
 /// 只在发版签 `update-manifest.json` 时使用，**绝不入库、绝不进 CI 日志**。
 ///
 /// 注意：验签用的是**运行中二进制里编译进去的**公钥，改这两个常量只对
@@ -128,8 +128,8 @@ const CHUNK: usize = 64 * 1024;
 /// `docs/S3-查重与审核-实施记录.md`、`docs/S7-发布与回滚-实施记录.md` §5.3）。
 ///
 /// 测试与本地演练用 `EVEJS_UPDATE_KEY_ID` / `EVEJS_UPDATE_PUBKEY` 覆盖，不必重编译。
-pub const UPDATE_KEY_ID: &str = "evejs-release-2026-09-28";
-pub const UPDATE_PUBKEY: &str = "yaeYfbkFF4IdHC8o/GcoEFktr1zy6wpihd2VGeGynVE=";
+pub const UPDATE_KEY_ID: &str = "evejs-release-2026-12-28";
+pub const UPDATE_PUBKEY: &str = "n+LN0/bYqhqSWuepBONuMlsikYczAc6tMF7Gmwqn15c=";
 
 /// 允许 `file://` / 本地路径清单的开关（只有 smoke 与本地演练该打开它）
 const ALLOW_LOCAL_ENV: &str = "EVEJS_UPDATE_ALLOW_LOCAL";

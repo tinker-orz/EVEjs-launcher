@@ -15,7 +15,8 @@ import path from "node:path";
 
 /** 仓库根：本文件在 `scripts/lib/` 下，往上两级 */
 export const ROOT = path.resolve(import.meta.dirname, "..", "..");
-export const DEFAULT_REPO = "diguo520/EVEjs-launcher";
+// 本仓的发布目标（fork 之后换成自己的命名空间，否则 release 会打到上游仓库）。
+export const DEFAULT_REPO = "tinker-orz/EVEjs-launcher";
 
 export const args = process.argv.slice(2);
 export const flag = (name) => args.includes(name);
