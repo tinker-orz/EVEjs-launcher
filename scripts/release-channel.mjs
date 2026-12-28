@@ -252,7 +252,20 @@ async function serveLegacyManifestOnNewest(version) {
 
   const legacyTag = value("--legacy-tag", DEFAULT_LEGACY_TAG);
   const legacy = await gh("GET", `/repos/${REPO}/releases/tags/${legacyTag}`);
-  if (!legacy) fail(`找不到旧通道 release：${legacyTag}`);
+  if (!legacy) {
+    // fork 出来的仓没有旧 Electron 通道（v0.1.28 那个 release 不存在）：
+    // Latest 仍跟随新版本，但**不挂**任何清单 —— 旧更新器拿到 404 只会「无更新」，
+    // 而不是被塞进一个 Tauri 产物。assertLatestIsNotOurs 对这条分支是放行的。
+    warn(`没有旧通道 release：${legacyTag}（本仓不发旧 Electron）—— Latest 跟随新版本、不挂清单`);
+    const assets = await gh("GET", `/repos/${REPO}/releases/${target.id}/assets`);
+    for (const asset of (assets || []).filter((item) => item.name === CHANNEL_ASSET)) {
+      await gh("DELETE", `/repos/${REPO}/releases/assets/${asset.id}`);
+      info(`已删除 ${tag} 上原有的 ${CHANNEL_ASSET}（${asset.size} 字节）`);
+    }
+    await gh("PATCH", `/repos/${REPO}/releases/${target.id}`, { make_latest: "true" });
+    ok(`Releases 的 Latest -> ${tag}（该 release 不挂 ${CHANNEL_ASSET}，旧更新器拿到空结果）`);
+    return;
+  }
   const legacyAsset = (legacy.assets || []).find((item) => item.name === CHANNEL_ASSET);
   if (!legacyAsset) fail(`${legacyTag} 上没有 ${CHANNEL_ASSET} —— 旧通道没有可下发的清单`);
 
