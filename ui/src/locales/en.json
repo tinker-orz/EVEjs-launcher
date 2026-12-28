@@ -4215,5 +4215,10 @@
   "备份迁移完成": "Backup migration complete",
   "已迁移 {n} 项": "Migrated {n} items",
   "备份迁移失败": "Backup migration failed",
-  "后端没有响应": "The backend did not respond"
+  "后端没有响应": "The backend did not respond",
+  "只填 IP 或域名，不要写成 1.2.3.4:2222；IPv6 写成 [::1] 的形式。": "Host only: an IP or a domain name, not 1.2.3.4:2222; write IPv6 as [::1].",
+  "跳板机（可选）": "Jump host (optional)",
+  "目标主机只能经跳板机访问时填写，格式 user@host:port；跳板机首次连接会以 TOFU 方式记录指纹。": "Fill this in only when the target host is reachable through a jump host; format user@host:port. The jump host's key is recorded on first connect (TOFU).",
+  "该主机只提供 ssh-rsa 主机密钥（SHA-1），连接时会自动启用兼容算法；建议在服务器上补一把 ed25519 主机密钥。": "This host only offers an ssh-rsa host key (SHA-1). A compatible algorithm is enabled automatically when connecting; consider adding an ed25519 host key on the server.",
+  "原始输出": "Raw output"
 }

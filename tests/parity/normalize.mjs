@@ -107,7 +107,12 @@ export function normalizeChannel(channel, node) {
 export function normalize(node) {
   if (typeof node === "string") {
     if (ISO.test(node)) return "<timestamp>";
-    return node.replace(USER_HOME, "<user-home>").replace(UNC_PREFIX, "").replace(ABS_PATH, "<abs-path>");
+    // 顺序有讲究：先删 `\\?\` 前缀、再按盘符吃掉整段路径、最后才轮到用户目录。
+    // 反过来（USER_HOME 在前）会先把「盘符 + 用户目录」那一段换成 `<user-home>`，
+    // 剩下的半段没有盘符、ABS_PATH 不再命中 —— 于是仓库放在用户目录下的机器会
+    // 产出 `<user-home>\Documents\...`，与基线里的 `<abs-path>` 对不上（2026-12-28 实测）。
+    // 统一收敛到 `<abs-path>` 还顺带把用户名从 dump 里抹掉了。
+    return node.replace(UNC_PREFIX, "").replace(ABS_PATH, "<abs-path>").replace(USER_HOME, "<abs-path>");
   }
   if (Array.isArray(node)) return node.map((item) => normalize(item));
   if (node && typeof node === "object") {

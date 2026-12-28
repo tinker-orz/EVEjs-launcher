@@ -4215,5 +4215,10 @@
   "备份迁移完成": "Sicherungsmigration abgeschlossen",
   "已迁移 {n} 项": "{n} Einträge migriert",
   "备份迁移失败": "Sicherungsmigration fehlgeschlagen",
-  "后端没有响应": "Das Backend hat nicht geantwortet"
+  "后端没有响应": "Das Backend hat nicht geantwortet",
+  "只填 IP 或域名，不要写成 1.2.3.4:2222；IPv6 写成 [::1] 的形式。": "Nur den Host eintragen (IP oder Domainname), nicht 1.2.3.4:2222; IPv6 als [::1] schreiben.",
+  "跳板机（可选）": "Jump-Host (optional)",
+  "目标主机只能经跳板机访问时填写，格式 user@host:port；跳板机首次连接会以 TOFU 方式记录指纹。": "Nur ausfüllen, wenn der Zielhost nur über einen Jump-Host erreichbar ist; Format user@host:port. Der Schlüssel des Jump-Hosts wird beim ersten Verbindungsaufbau per TOFU gespeichert.",
+  "该主机只提供 ssh-rsa 主机密钥（SHA-1），连接时会自动启用兼容算法；建议在服务器上补一把 ed25519 主机密钥。": "Dieser Host bietet nur einen ssh-rsa-Hostschlüssel (SHA-1). Beim Verbinden wird automatisch ein kompatibler Algorithmus aktiviert; besser zusätzlich einen ed25519-Hostschlüssel auf dem Server anlegen.",
+  "原始输出": "Rohausgabe"
 }

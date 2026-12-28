@@ -325,9 +325,11 @@ fn classify(lines: Vec<String>) -> HostKeys {
         _ => 2,
     });
     let legacy_rsa = !lines.is_empty()
-        && lines
-            .iter()
-            .all(|line| key_type(line).map(|kind| kind == "ssh-rsa").unwrap_or(false));
+        && lines.iter().all(|line| {
+            key_type(line)
+                .map(|kind| kind == "ssh-rsa")
+                .unwrap_or(false)
+        });
     HostKeys { lines, legacy_rsa }
 }
 
@@ -341,8 +343,7 @@ fn check_private_key(raw_path: &str) -> Result<(), String> {
     let mut head = Vec::new();
     {
         use std::io::Read;
-        let handle =
-            std::fs::File::open(file).map_err(|err| format!("读取私钥失败：{err}"))?;
+        let handle = std::fs::File::open(file).map_err(|err| format!("读取私钥失败：{err}"))?;
         handle
             .take(4096)
             .read_to_end(&mut head)
@@ -676,8 +677,78 @@ async fn scan_via_jump(
     })
 }
 
+/// 从一份 known_hosts 文本里挑出属于目标主机的密钥行。
+fn probe_lines(text: &str, host: &str, port: u16) -> Vec<String> {
+    parse_scan_lines(text)
+        .into_iter()
+        .filter(|line| {
+            key_parts(line)
+                .map(|(entry, _, _)| host_entry_matches(&entry, host, port))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Windows 自带 OpenSSH 的 `ssh-keyscan` 内置算法表会选中客户端实现不了的
+/// `sntrup761x25519-sha512@openssh.com`（OpenSSH 10.x 服务端首选它），而 Windows 版
+/// `ssh-keyscan` 既不认 `-o` 也不认 `-O KexAlgorithms`，于是只回 banner 行、拿不到密钥。
+/// 兜底改走完整 `ssh` 客户端：KEX 成功后主机密钥会被写进临时 known_hosts，读出来即可。
+/// 认证用 `none` 直接失败，不打扰服务器、不消耗密码尝试次数。
+async fn probe_host_key(
+    runtime: &RuntimePaths,
+    options: &RemoteOptions,
+) -> Result<ScanRaw, String> {
+    let dir = runtime.temp.join("scan");
+    std::fs::create_dir_all(&dir).map_err(|err| format!("创建扫描临时目录失败：{err}"))?;
+    let seq = ASKPASS_SEQ.fetch_add(1, Ordering::SeqCst);
+    let probe = dir.join(format!("probe-{}-{}.kh", std::process::id(), seq));
+    let _ = std::fs::remove_file(&probe);
+
+    let mut command = tokio::process::Command::new(ssh_tool("ssh"));
+    command
+        .arg("-p")
+        .arg(options.port.to_string())
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("-o")
+        .arg("PreferredAuthentications=none")
+        .arg("-o")
+        .arg("PubkeyAuthentication=no")
+        .arg("-o")
+        .arg(format!("ConnectTimeout={}", scan_timeout()))
+        .arg("-o")
+        .arg(format!("UserKnownHostsFile={}", probe.display()))
+        .arg(ssh_target(options))
+        .arg("exit");
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+
+    let output = command
+        .output()
+        .await
+        .map_err(|err| format!("执行 ssh 主机密钥探测失败：{err}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let text = std::fs::read_to_string(&probe).unwrap_or_default();
+    let _ = std::fs::remove_file(&probe);
+    Ok(ScanRaw {
+        lines: probe_lines(&text, &options.host, options.port),
+        stderr,
+    })
+}
+
 /// 三次尝试：默认算法 → 明确要 ed25519/ecdsa/rsa → 只要 rsa（老服务器）。
-async fn host_keys(options: &RemoteOptions, jump_known: &Path) -> Result<HostKeys, String> {
+/// 三次都只拿到 banner 行时，若为直连再补一次 ssh 探测（Windows 版 keyscan 的算法表不可靠）。
+async fn host_keys(
+    runtime: &RuntimePaths,
+    options: &RemoteOptions,
+    jump_known: &Path,
+) -> Result<HostKeys, String> {
     let via_jump = !options.jump.trim().is_empty();
     let mut last_stderr = String::new();
     for types in [None, Some("ed25519,ecdsa,rsa"), Some("rsa")] {
@@ -689,7 +760,31 @@ async fn host_keys(options: &RemoteOptions, jump_known: &Path) -> Result<HostKey
         if !raw.lines.is_empty() {
             return Ok(classify(raw.lines));
         }
-        last_stderr = raw.stderr;
+        if !raw.stderr.trim().is_empty() {
+            last_stderr = raw.stderr;
+        }
+    }
+    if !via_jump {
+        // 端口不通 / 超时的时候再探一次只是白等一个超时，直接交给诊断。
+        let text = last_stderr.to_ascii_lowercase();
+        let hopeless = [
+            "connection refused",
+            "timed out",
+            "timeout",
+            "no route to host",
+            "network is unreachable",
+        ]
+        .iter()
+        .any(|needle| text.contains(needle));
+        if !hopeless {
+            let raw = probe_host_key(runtime, options).await?;
+            if !raw.lines.is_empty() {
+                return Ok(classify(raw.lines));
+            }
+            if !raw.stderr.trim().is_empty() {
+                last_stderr = raw.stderr;
+            }
+        }
     }
     Err(diagnose_scan(&last_stderr, options))
 }
@@ -707,6 +802,13 @@ fn diagnose_scan(stderr: &str, options: &RemoteOptions) -> String {
     if text.contains("no matching host key") || text.contains("their offer: ssh-rsa") {
         format!(
             "{prefix}读取主机密钥失败：{host}:{port} 只提供 SHA-1 的 ssh-rsa 主机密钥。请在服务器上执行 sudo ssh-keygen -A && sudo systemctl restart sshd 补一把 ed25519 主机密钥"
+        )
+    } else if text.contains("unsupported kex")
+        || text.contains("no matching key exchange")
+        || text.contains("sntrup761")
+    {
+        format!(
+            "{prefix}读取主机密钥失败：本机 OpenSSH 与服务端 {host}:{port} 没有共同的密钥交换算法（服务端多为 OpenSSH 10.x，首选 sntrup761x25519-sha512@openssh.com）。启动器已自动改用 ssh 直连探测；仍失败时请升级 Windows 版 OpenSSH（winget install Microsoft.OpenSSH.Beta）或改走跳板机"
         )
     } else if text.contains("connection refused") {
         format!(
@@ -935,7 +1037,8 @@ fn ssh_failure_detail(
     {
         (
             "私钥格式或口令不被 OpenSSH 接受".to_string(),
-            "确认是 OpenSSH/PEM 私钥（不是 .ppk、不是 .pub）；有口令的密钥请改用 ssh-agent 认证".to_string(),
+            "确认是 OpenSSH/PEM 私钥（不是 .ppk、不是 .pub）；有口令的密钥请改用 ssh-agent 认证"
+                .to_string(),
             String::new(),
         )
     } else if text.contains("permission denied") {
@@ -959,6 +1062,13 @@ fn ssh_failure_detail(
         (
             "服务器与客户端没有共同的主机密钥算法（通常是只有 SHA-1 的 ssh-rsa）".to_string(),
             "在服务器执行 sudo ssh-keygen -A && sudo systemctl restart sshd 补一把 ed25519 主机密钥".to_string(),
+            String::new(),
+        )
+    } else if text.contains("unsupported kex") || text.contains("no matching key exchange method") {
+        (
+            "本机 OpenSSH 与服务端的密钥交换算法没有交集（服务端 OpenSSH 10.x 首选 sntrup761）"
+                .to_string(),
+            "升级 Windows 版 OpenSSH 后重试（winget install Microsoft.OpenSSH.Beta），或在服务端 sshd_config 的 KexAlgorithms 里保留 curve25519-sha256 后重启 sshd".to_string(),
             String::new(),
         )
     } else if text.contains("connection refused") {
@@ -1468,7 +1578,7 @@ pub async fn test(runtime: &RuntimePaths, value: &Value) -> Value {
         Err(reason) => return err_json(reason),
     };
     let jump_known = jump_known_hosts(runtime);
-    let keys = match host_keys(&options, &jump_known).await {
+    let keys = match host_keys(runtime, &options, &jump_known).await {
         Ok(keys) => keys,
         Err(reason) => return err_json(reason),
     };
@@ -1546,8 +1656,7 @@ pub async fn check(runtime: &RuntimePaths, value: &Value) -> Value {
     match run_capture(&options, &known_hosts, &askpass, &script).await {
         Ok((0, output, _)) => build_checks(&parse_kv(&output)),
         Ok((_, _, stderr)) => {
-            let (reason, hint, command) =
-                ssh_failure_detail(&stderr, "检查远程环境失败", &options);
+            let (reason, hint, command) = ssh_failure_detail(&stderr, "检查远程环境失败", &options);
             err_json_hint(reason, hint, command, stderr)
         }
         Err(reason) => err_json(reason),
@@ -1766,6 +1875,28 @@ mod tests {
     }
 
     #[test]
+    fn probe_lines_keep_only_target_host() {
+        // ssh 探测会把跳板机 / 其它主机的记录也写进同一份临时 known_hosts，必须按主机+端口筛。
+        let text = "\
+10.0.0.189 ssh-ed25519 AAAA_ed
+10.0.0.190 ssh-rsa AAAA_other
+# 注释行
+";
+        let plain = probe_lines(text, "10.0.0.189", 22);
+        assert_eq!(plain.len(), 1);
+        assert!(plain[0].contains("AAAA_ed"));
+        assert!(probe_lines(text, "10.0.0.191", 22).is_empty());
+        // 非 22 端口：ssh 写成 `[host]:port`，不能被当成默认端口那台主机。
+        let custom = "[10.0.0.189]:2222 ssh-ed25519 AAAA_ed2\n";
+        assert_eq!(probe_lines(custom, "10.0.0.189", 2222).len(), 1);
+        assert!(probe_lines(custom, "10.0.0.189", 22).is_empty());
+        // 只拿到 banner 注释行时不能当密钥用。
+        assert!(
+            probe_lines("# 10.0.0.189:22 SSH-2.0-OpenSSH_10.2p1\n", "10.0.0.189", 22).is_empty()
+        );
+    }
+
+    #[test]
     fn known_hosts_matches_by_key_blob() {
         let dir = std::env::temp_dir().join(format!("evejs-kh-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1780,7 +1911,10 @@ mod tests {
         )
         .unwrap();
         // 主机写法变了、注释变了，只要密钥内容一致就算同一个指纹。
-        assert!(known_hosts_contains(&path, "[example.com]:22 ssh-ed25519 BBB"));
+        assert!(known_hosts_contains(
+            &path,
+            "[example.com]:22 ssh-ed25519 BBB"
+        ));
         assert!(!known_hosts_contains(&path, "example.com ssh-ed25519 CCC"));
         assert!(known_hosts_has_host(&path, "example.com", 22));
         assert!(!known_hosts_only_rsa(&path, "example.com", 22));

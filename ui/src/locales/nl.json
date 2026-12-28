@@ -4215,5 +4215,10 @@
   "备份迁移完成": "Back-upmigratie voltooid",
   "已迁移 {n} 项": "{n} items gemigreerd",
   "备份迁移失败": "Back-upmigratie mislukt",
-  "后端没有响应": "De backend reageerde niet"
+  "后端没有响应": "De backend reageerde niet",
+  "只填 IP 或域名，不要写成 1.2.3.4:2222；IPv6 写成 [::1] 的形式。": "Vul alleen de host in (IP of domeinnaam), niet 1.2.3.4:2222; schrijf IPv6 als [::1].",
+  "跳板机（可选）": "Spronghost (optioneel)",
+  "目标主机只能经跳板机访问时填写，格式 user@host:port；跳板机首次连接会以 TOFU 方式记录指纹。": "Alleen invullen als de doelserver alleen via een spronghost bereikbaar is; notatie user@host:port. De sleutel van de spronghost wordt bij de eerste verbinding via TOFU vastgelegd.",
+  "该主机只提供 ssh-rsa 主机密钥（SHA-1），连接时会自动启用兼容算法；建议在服务器上补一把 ed25519 主机密钥。": "Deze host biedt alleen een ssh-rsa hostsleutel (SHA-1). Bij het verbinden wordt automatisch een compatibel algoritme aangezet; voeg bij voorkeur een ed25519 hostsleutel toe op de server.",
+  "原始输出": "Ruwe uitvoer"
 }

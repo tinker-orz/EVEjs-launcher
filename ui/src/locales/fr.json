@@ -4215,5 +4215,10 @@
   "备份迁移完成": "Migration des sauvegardes terminée",
   "已迁移 {n} 项": "{n} éléments migrés",
   "备份迁移失败": "Échec de la migration des sauvegardes",
-  "后端没有响应": "Le backend n'a pas répondu"
+  "后端没有响应": "Le backend n'a pas répondu",
+  "只填 IP 或域名，不要写成 1.2.3.4:2222；IPv6 写成 [::1] 的形式。": "Indiquez uniquement l'hôte (IP ou nom de domaine), pas 1.2.3.4:2222 ; pour l'IPv6, écrivez [::1].",
+  "跳板机（可选）": "Hôte bastion (facultatif)",
+  "目标主机只能经跳板机访问时填写，格式 user@host:port；跳板机首次连接会以 TOFU 方式记录指纹。": "À remplir uniquement si l'hôte cible n'est joignable que via un hôte bastion ; format user@host:port. La clé du bastion est enregistrée à la première connexion (TOFU).",
+  "该主机只提供 ssh-rsa 主机密钥（SHA-1），连接时会自动启用兼容算法；建议在服务器上补一把 ed25519 主机密钥。": "Cet hôte ne propose qu'une clé d'hôte ssh-rsa (SHA-1). Un algorithme compatible est activé automatiquement à la connexion ; ajoutez de préférence une clé d'hôte ed25519 sur le serveur.",
+  "原始输出": "Sortie brute"
 }
