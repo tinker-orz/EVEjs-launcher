@@ -94,6 +94,10 @@ interface RemoteTestResult {
   needsTrust?: boolean
   fingerprint?: string
   hostKey?: string
+  legacyRsa?: boolean
+  hint?: string
+  command?: string
+  detail?: string
   host?: string
   port?: number
   user?: string
@@ -230,6 +234,7 @@ export function ServerDeployDialog({
   const [host, setHost] = React.useState("")
   const [sshPort, setSshPort] = React.useState("22")
   const [sshUser, setSshUser] = React.useState("")
+  const [jump, setJump] = React.useState("")
   const [authMode, setAuthMode] = React.useState<AuthMode>("key")
   const [keyPath, setKeyPath] = React.useState("")
   const [sshPassword, setSshPassword] = React.useState("")
@@ -240,8 +245,14 @@ export function ServerDeployDialog({
   const [pendingTrust, setPendingTrust] = React.useState<{
     fingerprint: string
     hostKey: string
+    legacyRsa?: boolean
   } | null>(null)
   const [remoteChecked, setRemoteChecked] = React.useState(false)
+  const [diagnostic, setDiagnostic] = React.useState<{
+    hint: string
+    detail: string
+    command: string
+  } | null>(null)
 
   const busy = phase === "running"
   const canRun =
@@ -259,6 +270,7 @@ export function ServerDeployDialog({
       host: host.trim(),
       port: Number(sshPort) || 22,
       user: sshUser.trim(),
+      jump: jump.trim(),
       auth: authMode,
       keyPath: keyPath.trim(),
       sshPassword: authMode === "pass" ? sshPassword : "",
@@ -274,6 +286,7 @@ export function ServerDeployDialog({
       host,
       sshPort,
       sshUser,
+      jump,
       authMode,
       keyPath,
       sshPassword,
@@ -543,6 +556,7 @@ export function ServerDeployDialog({
     setBusyAction("check")
     setLastAction("check")
     setError("")
+    setDiagnostic(null)
     setProgress(10)
     setMessage(t("正在测试 SSH 连接…"))
     const result = await callOr<RemoteTestResult>(
@@ -563,6 +577,7 @@ export function ServerDeployDialog({
       setPendingTrust({
         fingerprint: result.fingerprint || "",
         hostKey: result.hostKey || "",
+        legacyRsa: Boolean(result.legacyRsa),
       })
       setPhase("idle")
       setBusyAction(null)
@@ -574,10 +589,16 @@ export function ServerDeployDialog({
       setPhase("error")
       setBusyAction(null)
       setError(result.reason || t("SSH 连接失败"))
+      setDiagnostic({
+        hint: result.hint || "",
+        detail: result.detail || "",
+        command: result.command || "",
+      })
       return
     }
     setRemoteTrusted(true)
     setPendingTrust(null)
+    setDiagnostic(null)
     setPhase("idle")
     setBusyAction(null)
     setProgress(100)
@@ -970,6 +991,9 @@ export function ServerDeployDialog({
                   disabled={busy}
                 />
               </div>
+              <p className="text-[10px] leading-relaxed text-muted-foreground">
+                {t("只填 IP 或域名，不要写成 1.2.3.4:2222；IPv6 写成 [::1] 的形式。")}
+              </p>
             </div>
 
             <div className="space-y-2">
@@ -986,6 +1010,25 @@ export function ServerDeployDialog({
                 placeholder="ubuntu"
                 disabled={busy}
               />
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-[11px] font-medium text-muted-foreground">
+                {t("跳板机（可选）")}
+              </div>
+              <Input
+                value={jump}
+                onChange={(event) => {
+                  setJump(event.target.value)
+                  setRemoteTrusted(false)
+                  setRemoteChecked(false)
+                }}
+                placeholder="ops@10.0.0.1:22"
+                disabled={busy}
+              />
+              <p className="text-[10px] leading-relaxed text-muted-foreground">
+                {t("目标主机只能经跳板机访问时填写，格式 user@host:port；跳板机首次连接会以 TOFU 方式记录指纹。")}
+              </p>
             </div>
 
             <div className="space-y-2">
@@ -1148,6 +1191,11 @@ export function ServerDeployDialog({
                 <div className="mt-1 break-all font-mono text-foreground">
                   {pendingTrust.fingerprint}
                 </div>
+                {pendingTrust.legacyRsa ? (
+                  <p className="mt-1 text-[10px] leading-relaxed text-muted-foreground">
+                    {t("该主机只提供 ssh-rsa 主机密钥（SHA-1），连接时会自动启用兼容算法；建议在服务器上补一把 ed25519 主机密钥。")}
+                  </p>
+                ) : null}
                 <Button
                   type="button"
                   size="sm"
@@ -1235,6 +1283,43 @@ export function ServerDeployDialog({
               ) : null}
               {error ? (
                 <p className="mt-1 text-[11px] text-destructive">{setupText(error)}</p>
+              ) : null}
+              {diagnostic && (diagnostic.hint || diagnostic.command || diagnostic.detail) ? (
+                <div className="mt-2 space-y-1.5 rounded-md border border-border/70 bg-secondary/25 p-2 text-[10px]">
+                  {diagnostic.hint ? (
+                    <p className="whitespace-pre-wrap break-words leading-relaxed text-muted-foreground">
+                      {diagnostic.hint}
+                    </p>
+                  ) : null}
+                  {diagnostic.command ? (
+                    <div className="flex items-start gap-2">
+                      <code className="min-w-0 flex-1 break-all font-mono text-foreground/80">
+                        {diagnostic.command}
+                      </code>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 shrink-0 px-2 text-[10px]"
+                        onClick={() =>
+                          void navigator.clipboard?.writeText(diagnostic.command || "")
+                        }
+                      >
+                        {t("复制")}
+                      </Button>
+                    </div>
+                  ) : null}
+                  {diagnostic.detail ? (
+                    <details>
+                      <summary className="cursor-pointer text-muted-foreground">
+                        {t("原始输出")}
+                      </summary>
+                      <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] leading-relaxed text-muted-foreground">
+                        {diagnostic.detail}
+                      </pre>
+                    </details>
+                  ) : null}
+                </div>
               ) : null}
             </div>
 

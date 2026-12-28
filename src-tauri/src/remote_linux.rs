@@ -59,6 +59,9 @@ struct RemoteOptions {
     port: u16,
     #[serde(default)]
     user: String,
+    /// 可选跳板机：`[user@]host[:port]`，为空表示直连。
+    #[serde(default)]
+    jump: String,
     /// `key` = 私钥文件；`agent` = 使用 ssh-agent。
     #[serde(default = "default_auth")]
     auth: String,
@@ -92,8 +95,9 @@ struct RemoteOptions {
 
 impl RemoteOptions {
     fn parse(value: &Value) -> Result<Self, String> {
-        let options: Self = serde_json::from_value(value.clone())
+        let mut options: Self = serde_json::from_value(value.clone())
             .map_err(|err| format!("远程部署选项不完整：{err}"))?;
+        options.host = normalize_host(&options.host)?;
         options.validate()?;
         Ok(options)
     }
@@ -123,6 +127,20 @@ impl RemoteOptions {
         if self.port == 0 {
             return Err("SSH 端口无效".to_string());
         }
+        let jump = self.jump.trim();
+        if !jump.is_empty() {
+            if jump.chars().any(char::is_whitespace) {
+                return Err("跳板机地址不能包含空格".to_string());
+            }
+            if jump.starts_with('-') {
+                return Err("跳板机地址不能以 - 开头".to_string());
+            }
+            if !jump.chars().all(|ch| {
+                ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '@' | ':' | '[' | ']')
+            }) {
+                return Err("跳板机地址包含非法字符".to_string());
+            }
+        }
         if !matches!(self.auth.as_str(), "key" | "agent" | "pass") {
             return Err("认证方式无效".to_string());
         }
@@ -130,9 +148,7 @@ impl RemoteOptions {
             if self.key_path.trim().is_empty() {
                 return Err("请选择 SSH 私钥文件".to_string());
             }
-            if !Path::new(self.key_path.trim()).is_file() {
-                return Err("SSH 私钥文件不存在".to_string());
-            }
+            check_private_key(&self.key_path)?;
         }
         let dir = self.remote_dir.trim();
         if !dir.starts_with('/') {
@@ -185,6 +201,29 @@ fn err_json(reason: impl Into<String>) -> Value {
     json!({ "ok": false, "reason": reason.into() })
 }
 
+/// 带诊断信息的失败返回：`hint` 给做法、`command` 给可复制命令、`detail` 给原始输出。
+fn err_json_hint(
+    reason: impl Into<String>,
+    hint: impl Into<String>,
+    command: impl Into<String>,
+    detail: impl Into<String>,
+) -> Value {
+    let mut value = json!({ "ok": false, "reason": reason.into() });
+    let hint = hint.into();
+    if !hint.is_empty() {
+        value["hint"] = json!(hint);
+    }
+    let command = command.into();
+    if !command.is_empty() {
+        value["command"] = json!(command);
+    }
+    let detail = detail.into();
+    if !detail.trim().is_empty() {
+        value["detail"] = json!(detail);
+    }
+    value
+}
+
 /// POSIX 单引号转义：`'` 闭合并转义为 `'\''`。
 fn shq(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -192,6 +231,143 @@ fn shq(value: &str) -> String {
 
 fn os(value: &str) -> OsString {
     OsString::from(value)
+}
+
+/// 主机密钥扫描结果：保留全部可用密钥行（ed25519 排最前），并标记「只有 ssh-rsa」。
+struct HostKeys {
+    lines: Vec<String>,
+    legacy_rsa: bool,
+}
+
+impl HostKeys {
+    fn preferred(&self) -> &str {
+        self.lines.first().map(String::as_str).unwrap_or_default()
+    }
+}
+
+/// 一次 `ssh-keyscan` 的原始结果。`stderr` 必须保留：以前丢掉它以后，
+/// 任何失败都只能显示「请检查主机地址、SSH 端口与网络连通性」。
+struct ScanRaw {
+    lines: Vec<String>,
+    stderr: String,
+}
+
+/// 统一主机写法：去掉 `ssh://`、`user@` 与结尾 `/`；IPv6 补方括号。
+/// `host:port` 直接拒绝——端口有独立输入框，混写会让 keyscan 去扫一个不存在的主机名。
+fn normalize_host(raw: &str) -> Result<String, String> {
+    let mut host = raw.trim();
+    if let Some(rest) = host.strip_prefix("ssh://") {
+        host = rest;
+    }
+    if let Some((_, rest)) = host.rsplit_once('@') {
+        host = rest;
+    }
+    let host = host.trim_end_matches('/').trim();
+    if host.is_empty() {
+        return Err("请填写远程主机地址".to_string());
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((addr, _)) = rest.split_once("]:") {
+            return Err(format!(
+                "IPv6 地址不要带端口，端口请填右侧端口框（地址写作 [{addr}]）"
+            ));
+        }
+        if !rest.ends_with(']') {
+            return Err("IPv6 地址缺少右方括号".to_string());
+        }
+        return Ok(host.to_string());
+    }
+    if host.matches(':').count() > 1 {
+        return Ok(format!("[{host}]"));
+    }
+    if host.contains(':') {
+        return Err("主机栏只填 IP 或域名，端口请填右侧的端口输入框".to_string());
+    }
+    Ok(host.to_string())
+}
+
+/// 去掉 IPv6 的方括号，交给 `ssh-keyscan`。
+fn bare_host(host: &str) -> &str {
+    let host = host.trim();
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn scan_timeout() -> u64 {
+    std::env::var("EVEJS_SSH_SCAN_TIMEOUT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|value| value.clamp(5, 120))
+        .unwrap_or(20)
+}
+
+fn key_type(line: &str) -> Option<&str> {
+    line.split_whitespace().nth(1)
+}
+
+fn parse_scan_lines(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| line.split_whitespace().count() >= 3)
+        .map(str::to_string)
+        .collect()
+}
+
+/// ed25519 优先、其次 ecdsa、最后 rsa；只有 rsa 时标记为老服务器。
+fn classify(lines: Vec<String>) -> HostKeys {
+    let mut lines = lines;
+    lines.sort_by_key(|line| match key_type(line) {
+        Some(kind) if kind.contains("ed25519") => 0,
+        Some(kind) if kind.contains("ecdsa") => 1,
+        _ => 2,
+    });
+    let legacy_rsa = !lines.is_empty()
+        && lines
+            .iter()
+            .all(|line| key_type(line).map(|kind| kind == "ssh-rsa").unwrap_or(false));
+    HostKeys { lines, legacy_rsa }
+}
+
+/// 私钥预检：把「认证阶段才炸」的问题提前成一句人话。
+fn check_private_key(raw_path: &str) -> Result<(), String> {
+    let path = raw_path.trim().trim_matches('"').trim_matches('\'');
+    let file = Path::new(path);
+    if !file.is_file() {
+        return Err(format!("SSH 私钥文件不存在：{path}"));
+    }
+    let mut head = Vec::new();
+    {
+        use std::io::Read;
+        let handle =
+            std::fs::File::open(file).map_err(|err| format!("读取私钥失败：{err}"))?;
+        handle
+            .take(4096)
+            .read_to_end(&mut head)
+            .map_err(|err| format!("读取私钥失败：{err}"))?;
+    }
+    let text = String::from_utf8_lossy(&head);
+    if text.starts_with("PuTTY-User-Key-File") || path.to_ascii_lowercase().ends_with(".ppk") {
+        return Err("这是 PuTTY 的 .ppk 私钥；请用 PuTTYgen 转成 OpenSSH 私钥后再试".to_string());
+    }
+    if text.contains("Proc-Type: 4,ENCRYPTED") || text.contains("BEGIN ENCRYPTED PRIVATE KEY") {
+        return Err(
+            "私钥有口令保护，启动器没有输入口令的入口；请改用「ssh-agent」认证，或导出一把无口令的专用密钥"
+                .to_string(),
+        );
+    }
+    if !text.contains("PRIVATE KEY") {
+        return Err("这不是 OpenSSH/PEM 私钥（可能选成了 .pub 公钥或别的文件）".to_string());
+    }
+    Ok(())
+}
+
+fn host_entry_matches(entry: &str, host: &str, port: u16) -> bool {
+    let plain = bare_host(host);
+    let bracketed = format!("[{plain}]:{port}");
+    entry == bracketed || entry == plain || (port == 22 && entry == format!("[{plain}]:22"))
 }
 
 /// 优先使用 Windows 自带 OpenSSH（避免用户装过别的 ssh 导致参数不兼容）。
@@ -216,6 +392,11 @@ fn ensure_known_hosts(runtime: &RuntimePaths) -> Result<PathBuf, String> {
     Ok(dir.join("known_hosts"))
 }
 
+/// 跳板机自己的指纹单独存一份，避免把两段主机的记录混在一起。
+fn jump_known_hosts(runtime: &RuntimePaths) -> PathBuf {
+    ssh_dir(runtime).join("known_hosts_jump")
+}
+
 fn ssh_target(options: &RemoteOptions) -> String {
     format!("{}@{}", options.user.trim(), options.host.trim())
 }
@@ -235,6 +416,24 @@ fn base_ssh_args(options: &RemoteOptions, known_hosts: &Path) -> Result<Vec<OsSt
     }
     args.push(os("-o"));
     args.push(os(&format!("UserKnownHostsFile={}", known_hosts.display())));
+    // 跳板机交给 -J，由 ssh 自己完成第二段握手。
+    if !options.jump.trim().is_empty() {
+        args.push(os("-J"));
+        args.push(os(options.jump.trim()));
+    }
+    // 只有 ssh-rsa 主机密钥的老服务器：known_hosts 里只有 rsa 记录时才追加该算法。
+    // 指纹仍然由用户确认，这里只解决「算法协商不出来」。
+    if known_hosts_only_rsa(known_hosts, &options.host, options.port) {
+        args.push(os("-o"));
+        args.push(os("HostKeyAlgorithms=+ssh-rsa"));
+    }
+    args.extend(auth_args(options)?);
+    Ok(args)
+}
+
+/// 认证相关参数，跳板机那一跳复用同一套身份。
+fn auth_args(options: &RemoteOptions) -> Result<Vec<OsString>, String> {
+    let mut args: Vec<OsString> = Vec::new();
     match options.auth.as_str() {
         "key" => {
             args.push(os("-o"));
@@ -403,14 +602,17 @@ async fn run_capture(
     ))
 }
 
-async fn keyscan(options: &RemoteOptions) -> Result<String, String> {
+async fn scan_direct(options: &RemoteOptions, types: Option<&str>) -> Result<ScanRaw, String> {
     let mut command = tokio::process::Command::new(ssh_tool("ssh-keyscan"));
     command
         .arg("-p")
         .arg(options.port.to_string())
         .arg("-T")
-        .arg("10")
-        .arg(options.host.trim());
+        .arg(scan_timeout().to_string());
+    if let Some(types) = types {
+        command.arg("-t").arg(types);
+    }
+    command.arg(bare_host(&options.host));
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -422,22 +624,140 @@ async fn keyscan(options: &RemoteOptions) -> Result<String, String> {
         .output()
         .await
         .map_err(|err| format!("执行 ssh-keyscan 失败：{err}"))?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut fallback: Option<String> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        // 优先 ed25519（更短、更现代），否则用第一条。
-        if line.contains(" ssh-ed25519 ") {
-            return Ok(line.to_string());
-        }
-        if fallback.is_none() {
-            fallback = Some(line.to_string());
-        }
+    Ok(ScanRaw {
+        lines: parse_scan_lines(&String::from_utf8_lossy(&output.stdout)),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// 目标只能经跳板机访问时，在跳板机上执行 `ssh-keyscan` 读目标主机密钥。
+/// 跳板机自身第一次连接用 `accept-new`（TOFU）记到独立的 known_hosts_jump。
+async fn scan_via_jump(
+    options: &RemoteOptions,
+    jump_known: &Path,
+    types: Option<&str>,
+) -> Result<ScanRaw, String> {
+    let (jump_user, jump_host, jump_port) = jump_parts(&options.jump)?;
+    let login = if jump_user.is_empty() {
+        options.user.trim().to_string()
+    } else {
+        jump_user
+    };
+    let mut command = tokio::process::Command::new(ssh_tool("ssh"));
+    command.arg("-p").arg(jump_port.to_string());
+    command.arg("-o").arg("StrictHostKeyChecking=accept-new");
+    command
+        .arg("-o")
+        .arg(format!("UserKnownHostsFile={}", jump_known.display()));
+    command.arg("-o").arg("ConnectTimeout=20");
+    command.args(auth_args(options)?);
+    command.arg(format!("{login}@{jump_host}"));
+    command.arg("ssh-keyscan");
+    command.arg("-p").arg(options.port.to_string());
+    command.arg("-T").arg(scan_timeout().to_string());
+    if let Some(types) = types {
+        command.arg("-t").arg(types);
     }
-    fallback.ok_or_else(|| "无法读取远程主机密钥：请检查主机地址、SSH 端口与网络连通性".to_string())
+    command.arg(bare_host(&options.host));
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+
+    let output = command
+        .output()
+        .await
+        .map_err(|err| format!("经跳板机执行 ssh-keyscan 失败：{err}"))?;
+    Ok(ScanRaw {
+        lines: parse_scan_lines(&String::from_utf8_lossy(&output.stdout)),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+/// 三次尝试：默认算法 → 明确要 ed25519/ecdsa/rsa → 只要 rsa（老服务器）。
+async fn host_keys(options: &RemoteOptions, jump_known: &Path) -> Result<HostKeys, String> {
+    let via_jump = !options.jump.trim().is_empty();
+    let mut last_stderr = String::new();
+    for types in [None, Some("ed25519,ecdsa,rsa"), Some("rsa")] {
+        let raw = if via_jump {
+            scan_via_jump(options, jump_known, types).await?
+        } else {
+            scan_direct(options, types).await?
+        };
+        if !raw.lines.is_empty() {
+            return Ok(classify(raw.lines));
+        }
+        last_stderr = raw.stderr;
+    }
+    Err(diagnose_scan(&last_stderr, options))
+}
+
+/// 把 keyscan 的失败翻成用户能直接照做的一句话。
+fn diagnose_scan(stderr: &str, options: &RemoteOptions) -> String {
+    let text = stderr.to_ascii_lowercase();
+    let host = bare_host(&options.host).to_string();
+    let port = options.port;
+    let prefix = if options.jump.trim().is_empty() {
+        String::new()
+    } else {
+        format!("经跳板机 {} ", options.jump.trim())
+    };
+    if text.contains("no matching host key") || text.contains("their offer: ssh-rsa") {
+        format!(
+            "{prefix}读取主机密钥失败：{host}:{port} 只提供 SHA-1 的 ssh-rsa 主机密钥。请在服务器上执行 sudo ssh-keygen -A && sudo systemctl restart sshd 补一把 ed25519 主机密钥"
+        )
+    } else if text.contains("connection refused") {
+        format!(
+            "{prefix}读取主机密钥失败：{host}:{port} 拒绝连接（端口填错、sshd 未启动，或被安全组/防火墙拦住）"
+        )
+    } else if text.contains("timed out") || text.contains("timeout") {
+        format!("{prefix}读取主机密钥失败：连接 {host}:{port} 超时（安全组未放行、IP 白名单或链路问题）")
+    } else if text.contains("kex_exchange") || text.contains("connection closed") {
+        format!("{prefix}读取主机密钥失败：握手被中断（可能是 fail2ban 封禁，或中间设备拦截）")
+    } else if text.trim().is_empty() {
+        format!(
+            "{prefix}读取主机密钥失败：{host}:{port} 没有返回任何主机密钥，也没有错误输出。常见原因是服务器只提供 SHA-1 的 ssh-rsa 密钥、端口被静默丢弃，或本机安全软件拦截了 ssh-keyscan。展开「详情」可复制诊断命令"
+        )
+    } else {
+        format!("{prefix}读取主机密钥失败：{}", first_line(stderr))
+    }
+}
+
+/// 拆解 `[user@]host[:port]`，IPv6 只接受 `[addr]:port` 形式。
+fn jump_parts(raw: &str) -> Result<(String, String, u16), String> {
+    let jump = raw.trim();
+    let jump = jump.strip_prefix("ssh://").unwrap_or(jump);
+    if jump.is_empty() {
+        return Err("跳板机地址为空".to_string());
+    }
+    let (user, rest) = match jump.rsplit_once('@') {
+        Some((user, rest)) if !user.is_empty() => (user.to_string(), rest),
+        _ => (String::new(), jump),
+    };
+    let (host, port) = if let Some(stripped) = rest.strip_prefix('[') {
+        match stripped.split_once("]:") {
+            Some((host, port)) => (
+                format!("[{host}]"),
+                port.parse::<u16>()
+                    .map_err(|_| "跳板机端口无效".to_string())?,
+            ),
+            None => (rest.to_string(), 22),
+        }
+    } else if let Some((host, port)) = rest.rsplit_once(':') {
+        (
+            host.to_string(),
+            port.parse::<u16>()
+                .map_err(|_| "跳板机端口无效".to_string())?,
+        )
+    } else {
+        (rest.to_string(), 22)
+    };
+    if host.is_empty() {
+        return Err("跳板机地址缺少主机名".to_string());
+    }
+    Ok((user, host, port))
 }
 
 async fn key_fingerprint(key_line: &str) -> Result<String, String> {
@@ -470,11 +790,28 @@ async fn key_fingerprint(key_line: &str) -> Result<String, String> {
     Err("无法计算主机指纹".to_string())
 }
 
+fn key_parts(line: &str) -> Option<(String, String, String)> {
+    let mut parts = line.split_whitespace();
+    let host = parts.next()?;
+    let kind = parts.next()?;
+    let blob = parts.next()?;
+    Some((host.to_string(), kind.to_string(), blob.to_string()))
+}
+
+/// 按密钥内容（类型 + base64 blob）比对，而不是整行字符串：
+/// 同一把主机密钥可能以 `host`、`[host]:22`、带注释等不同写法出现。
 fn known_hosts_contains(path: &Path, key_line: &str) -> bool {
+    let Some((_, kind, blob)) = key_parts(key_line.trim()) else {
+        return false;
+    };
     let Ok(raw) = std::fs::read_to_string(path) else {
         return false;
     };
-    raw.lines().map(str::trim).any(|line| line == key_line)
+    raw.lines().any(|line| {
+        key_parts(line.trim())
+            .map(|(_, other_kind, other_blob)| other_kind == kind && other_blob == blob)
+            .unwrap_or(false)
+    })
 }
 
 /// 只知道主机 / 端口时，判断是否已有一条匹配的 known_hosts 记录。
@@ -482,23 +819,59 @@ fn known_hosts_has_host(path: &Path, host: &str, port: u16) -> bool {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return false;
     };
-    let plain = host.trim();
-    let bracketed = format!("[{plain}]:{port}");
     raw.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .filter_map(|line| line.split_whitespace().next())
-        .any(|entry| {
-            if port == 22 {
-                entry == plain || entry == bracketed
-            } else {
-                entry == bracketed
-            }
-        })
+        .any(|entry| host_entry_matches(entry, host, port))
 }
 
-fn append_known_host(path: &Path, key_line: &str) -> Result<(), String> {
+/// 该主机在 known_hosts 里是否只有 ssh-rsa 记录（老服务器 → 需要 +ssh-rsa）。
+fn known_hosts_only_rsa(path: &Path, host: &str, port: u16) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let mut seen = false;
+    let mut only_rsa = true;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(entry) = parts.next() else {
+            continue;
+        };
+        let Some(kind) = parts.next() else {
+            continue;
+        };
+        if !host_entry_matches(entry, host, port) {
+            continue;
+        }
+        seen = true;
+        if kind != "ssh-rsa" {
+            only_rsa = false;
+        }
+    }
+    seen && only_rsa
+}
+
+/// 一次写入全部主机密钥（ed25519 / ecdsa / rsa 都留），后续 ssh 协商到哪种都能对上。
+fn append_known_hosts(path: &Path, lines: &[String]) -> Result<(), String> {
     use std::io::Write;
+    let mut pending = String::new();
+    let mut seen: Vec<String> = Vec::new();
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() || seen.iter().any(|item| item == line) {
+            continue;
+        }
+        seen.push(line.to_string());
+        if known_hosts_contains(path, line) {
+            continue;
+        }
+        pending.push_str(line);
+        pending.push('\n');
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
     let needs_newline = std::fs::read_to_string(path)
         .map(|text| !text.is_empty() && !text.ends_with('\n'))
         .unwrap_or(false);
@@ -510,7 +883,7 @@ fn append_known_host(path: &Path, key_line: &str) -> Result<(), String> {
     if needs_newline {
         let _ = writeln!(file);
     }
-    writeln!(file, "{key_line}").map_err(|err| format!("写入 known_hosts 失败：{err}"))
+    write!(file, "{pending}").map_err(|err| format!("写入 known_hosts 失败：{err}"))
 }
 
 fn first_line(text: &str) -> String {
@@ -531,6 +904,86 @@ fn ssh_failure(stderr: &str, fallback: &str) -> String {
         fallback.to_string()
     } else {
         format!("{fallback}：{line}")
+    }
+}
+
+/// 把 ssh 的 stderr 翻成「原因 + 做法 + 可复制命令」，覆盖登录阶段最常见的几类失败。
+fn ssh_failure_detail(
+    stderr: &str,
+    fallback: &str,
+    options: &RemoteOptions,
+) -> (String, String, String) {
+    let text = stderr.to_ascii_lowercase();
+    let target = format!("{}@{}", options.user.trim(), options.host.trim());
+    let diagnostic = format!(
+        "ssh -vvv -p {} -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=NUL {} exit",
+        options.port, target
+    );
+    if text.contains("unprotected private key file") || text.contains("are too open") {
+        let key = options.key_path.trim();
+        (
+            "私钥文件权限过宽，Windows OpenSSH 拒绝使用".to_string(),
+            format!(
+                "在 PowerShell 里收紧权限后重试：\nicacls \"{key}\" /inheritance:r /grant:r \"$env:USERNAME:R\""
+            ),
+            String::new(),
+        )
+    } else if text.contains("load key")
+        || text.contains("invalid format")
+        || text.contains("error in libcrypto")
+        || text.contains("incorrect passphrase")
+    {
+        (
+            "私钥格式或口令不被 OpenSSH 接受".to_string(),
+            "确认是 OpenSSH/PEM 私钥（不是 .ppk、不是 .pub）；有口令的密钥请改用 ssh-agent 认证".to_string(),
+            String::new(),
+        )
+    } else if text.contains("permission denied") {
+        (
+            "SSH 认证失败：服务器拒绝了这把密钥".to_string(),
+            format!(
+                "把公钥追加到服务器的 ~/.ssh/authorized_keys：\ntype \"{}.pub\" | ssh -p {} {} \"mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys\"",
+                options.key_path.trim(),
+                options.port,
+                target
+            ),
+            String::new(),
+        )
+    } else if text.contains("host key verification failed") {
+        (
+            "主机指纹校验失败：known_hosts 里的记录与服务器当前密钥不一致".to_string(),
+            "如果服务器重装过或换过主机密钥，先删掉启动器 ssh/known_hosts 里该主机的记录，再重新测试连接".to_string(),
+            String::new(),
+        )
+    } else if text.contains("no matching host key") {
+        (
+            "服务器与客户端没有共同的主机密钥算法（通常是只有 SHA-1 的 ssh-rsa）".to_string(),
+            "在服务器执行 sudo ssh-keygen -A && sudo systemctl restart sshd 补一把 ed25519 主机密钥".to_string(),
+            String::new(),
+        )
+    } else if text.contains("connection refused") {
+        (
+            "连接被拒绝".to_string(),
+            "确认 sshd 在监听、端口填对了、安全组放行了本机 IP".to_string(),
+            diagnostic,
+        )
+    } else if text.contains("timed out") || text.contains("timeout") {
+        (
+            "连接超时".to_string(),
+            "安全组 / IP 白名单 / 链路问题；先在本机确认端口可达".to_string(),
+            diagnostic,
+        )
+    } else {
+        let line = first_line(stderr);
+        if line.is_empty() {
+            (
+                fallback.to_string(),
+                "没有拿到 ssh 的输出：多半是本机安全软件拦截，或端口被静默丢弃".to_string(),
+                diagnostic,
+            )
+        } else {
+            (format!("{fallback}：{line}"), String::new(), diagnostic)
+        }
     }
 }
 
@@ -743,6 +1196,16 @@ ZIP="$DIR/downloads/$FILE"
 URL="{download_base}$FILE"
 printf '##stage\t5\t准备远程目录\n'
 mkdir -p "$DIR/releases" "$DIR/downloads" "$DIR/backups" "$DIR/shared/config" "$DIR/shared/certs"
+PREV=$(readlink -f "$DIR/current" 2>/dev/null || true)
+printf '##stage\t6\t检查 Docker 权限\n'
+if ! docker info >/dev/null 2>&1; then
+  echo "当前用户无法访问 Docker：把该用户加入 docker 组（sudo usermod -aG docker 用户名，重新登录），或改用有权限的账号" >&2
+  exit 22
+fi
+if ! docker compose version >/dev/null 2>&1; then
+  echo "远程主机缺少 Docker Compose v2（docker compose）" >&2
+  exit 23
+fi
 if [ ! -s "$ZIP" ]; then
   printf '##stage\t12\t下载服务端包\n'
   TMP="$ZIP.part"
@@ -758,7 +1221,18 @@ if [ ! -s "$ZIP" ]; then
   mv -f "$TMP" "$ZIP"
 fi
 printf '##stage\t45\t校验服务端包\n'
-if command -v sha256sum >/dev/null 2>&1; then sha256sum "$ZIP"; fi
+if command -v sha256sum >/dev/null 2>&1; then
+  GOT=$(sha256sum "$ZIP" | awk '{{print $1}}')
+  EXPECT=$(curl -fsSL "$URL.sha256" 2>/dev/null | awk '{{print $1}}' || true)
+  if [ -n "$EXPECT" ]; then
+    if [ "$GOT" != "$EXPECT" ]; then
+      echo "服务端包 sha256 不匹配：期望 $EXPECT，实际 $GOT" >&2
+      exit 21
+    fi
+  else
+    echo "警告：发布源没有该版本的 .sha256，已跳过哈希比对" >&2
+  fi
+fi
 if command -v unzip >/dev/null 2>&1; then
   unzip -tq "$ZIP" >/dev/null
 else
@@ -813,7 +1287,19 @@ if [ "$AUTOSTART" = "1" ]; then
     sleep 2
   done
   docker compose ps --all || true
-  if [ "$OK" = "1" ]; then printf '##stage\t98\t服务已健康\n'; else printf '##stage\t98\t服务尚未全部 healthy，请查看日志\n'; fi
+  if [ "$OK" = "1" ]; then
+    printf '##stage\t98\t服务已健康\n'
+    printf '{{"version":"%s","at":"%s","result":"ok"}}\n' "$VER" "$(date -u +%FT%TZ)" > "$DIR/shared/deploy-state.json"
+  else
+    printf '##stage\t98\t服务未在健康检查窗口内就绪\n'
+    docker compose logs --tail 80 server market 2>&1 || true
+    if [ -n "$PREV" ] && [ -d "$PREV" ] && [ "$PREV" != "$(readlink -f "$DIR/current" 2>/dev/null || true)" ]; then
+      ln -sfn "$PREV" "$DIR/current"
+      ( cd "$DIR/current" && docker compose up -d >/dev/null 2>&1 ) || true
+      echo "服务未就绪，已回滚到上一版本（$PREV）" >&2
+    fi
+    exit 30
+  fi
 else
   printf '##stage\t90\t已跳过自动启动\n'
 fi
@@ -981,22 +1467,25 @@ pub async fn test(runtime: &RuntimePaths, value: &Value) -> Value {
         Ok(path) => path,
         Err(reason) => return err_json(reason),
     };
-    let key_line = match keyscan(&options).await {
-        Ok(line) => line,
+    let jump_known = jump_known_hosts(runtime);
+    let keys = match host_keys(&options, &jump_known).await {
+        Ok(keys) => keys,
         Err(reason) => return err_json(reason),
     };
-    let fingerprint = match key_fingerprint(&key_line).await {
+    let preferred = keys.preferred().to_string();
+    let fingerprint = match key_fingerprint(&preferred).await {
         Ok(fingerprint) => fingerprint,
         Err(reason) => return err_json(reason),
     };
 
-    if !known_hosts_contains(&known_hosts, &key_line) {
+    if !known_hosts_contains(&known_hosts, &preferred) {
         if !options.trust {
             return json!({
                 "ok": false,
                 "needsTrust": true,
                 "fingerprint": fingerprint,
-                "hostKey": key_line,
+                "hostKey": preferred,
+                "legacyRsa": keys.legacy_rsa,
                 "host": options.host.trim(),
                 "port": options.port,
                 "reason": "首次连接需要确认主机指纹",
@@ -1005,7 +1494,7 @@ pub async fn test(runtime: &RuntimePaths, value: &Value) -> Value {
         if !options.fingerprint.trim().is_empty() && options.fingerprint.trim() != fingerprint {
             return err_json("主机指纹与第一次读取不一致，可能被中间人替换，已中止");
         }
-        if let Err(reason) = append_known_host(&known_hosts, &key_line) {
+        if let Err(reason) = append_known_hosts(&known_hosts, &keys.lines) {
             return err_json(reason);
         }
     }
@@ -1026,11 +1515,15 @@ printf '###system\\n'; uname -srm 2>/dev/null; printf '###end\\n'\n";
                 "user": user.trim(),
                 "system": system.trim(),
                 "fingerprint": fingerprint,
+                "legacyRsa": keys.legacy_rsa,
                 "host": options.host.trim(),
                 "port": options.port,
             })
         }
-        Ok((_, _, stderr)) => err_json(ssh_failure(&stderr, "SSH 连接失败")),
+        Ok((_, _, stderr)) => {
+            let (reason, hint, command) = ssh_failure_detail(&stderr, "SSH 连接失败", &options);
+            err_json_hint(reason, hint, command, stderr)
+        }
         Err(reason) => err_json(reason),
     }
 }
@@ -1052,7 +1545,11 @@ pub async fn check(runtime: &RuntimePaths, value: &Value) -> Value {
     };
     match run_capture(&options, &known_hosts, &askpass, &script).await {
         Ok((0, output, _)) => build_checks(&parse_kv(&output)),
-        Ok((_, _, stderr)) => err_json(ssh_failure(&stderr, "检查远程环境失败")),
+        Ok((_, _, stderr)) => {
+            let (reason, hint, command) =
+                ssh_failure_detail(&stderr, "检查远程环境失败", &options);
+            err_json_hint(reason, hint, command, stderr)
+        }
         Err(reason) => err_json(reason),
     }
 }
@@ -1237,5 +1734,135 @@ mod tests {
         let text = "###whoami\nalice\n###system\nLinux 6.8 x86_64\n###end\n";
         assert_eq!(section(text, "###whoami"), "alice");
         assert_eq!(section(text, "###system"), "Linux 6.8 x86_64");
+    }
+
+    #[test]
+    fn host_is_normalized_before_use() {
+        assert_eq!(normalize_host("  Example.com  ").unwrap(), "Example.com");
+        assert_eq!(normalize_host("ssh://root@10.0.0.5/").unwrap(), "10.0.0.5");
+        assert_eq!(normalize_host("::1").unwrap(), "[::1]");
+        assert_eq!(normalize_host("[2001:db8::1]").unwrap(), "[2001:db8::1]");
+        assert!(normalize_host("10.0.0.5:2222").is_err());
+        assert!(normalize_host("[::1]:2222").is_err());
+        assert!(normalize_host("   ").is_err());
+    }
+
+    #[test]
+    fn scan_lines_prefer_ed25519() {
+        let raw = "# host: 10.0.0.5:22\n10.0.0.5 ssh-rsa AAA\n10.0.0.5 ssh-ed25519 BBB\n";
+        let keys = classify(parse_scan_lines(raw));
+        assert!(keys.preferred().ends_with("BBB"));
+        assert!(keys.lines[0].contains("ssh-ed25519"));
+        assert!(!keys.legacy_rsa);
+        assert_eq!(keys.lines.len(), 2);
+    }
+
+    #[test]
+    fn scan_marks_rsa_only_hosts() {
+        let keys = classify(parse_scan_lines("10.0.0.5 ssh-rsa AAA\n"));
+        assert!(keys.legacy_rsa);
+        assert_eq!(keys.lines.len(), 1);
+        assert!(!classify(Vec::new()).legacy_rsa);
+    }
+
+    #[test]
+    fn known_hosts_matches_by_key_blob() {
+        let dir = std::env::temp_dir().join(format!("evejs-kh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known_hosts");
+        let _ = std::fs::remove_file(&path);
+        append_known_hosts(
+            &path,
+            &[
+                "example.com ssh-ed25519 BBB".to_string(),
+                "[example.com]:22 ssh-rsa AAA".to_string(),
+            ],
+        )
+        .unwrap();
+        // 主机写法变了、注释变了，只要密钥内容一致就算同一个指纹。
+        assert!(known_hosts_contains(&path, "[example.com]:22 ssh-ed25519 BBB"));
+        assert!(!known_hosts_contains(&path, "example.com ssh-ed25519 CCC"));
+        assert!(known_hosts_has_host(&path, "example.com", 22));
+        assert!(!known_hosts_only_rsa(&path, "example.com", 22));
+    }
+
+    #[test]
+    fn private_key_preflight_rejects_ppk_and_encrypted() {
+        let dir = std::env::temp_dir().join(format!("evejs-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ppk = dir.join("id.ppk");
+        std::fs::write(&ppk, "PuTTY-User-Key-File-3: ssh-rsa\n").unwrap();
+        assert!(check_private_key(ppk.to_str().unwrap()).is_err());
+        let enc = dir.join("id_rsa_enc");
+        std::fs::write(
+            &enc,
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n-----END RSA PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        assert!(check_private_key(enc.to_str().unwrap()).is_err());
+        let ok = dir.join("id_ed25519");
+        std::fs::write(&ok, "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n").unwrap();
+        assert!(check_private_key(ok.to_str().unwrap()).is_ok());
+        assert!(check_private_key("C:/definitely/missing/id_ed25519").is_err());
+    }
+
+    #[test]
+    fn ssh_args_follow_jump_and_legacy_hosts() {
+        let options = RemoteOptions::parse(&json!({
+            "host": "10.0.0.5",
+            "user": "root",
+            "auth": "agent",
+            "jump": "ops@10.0.0.1:2222"
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("evejs-args-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let known = dir.join("known_hosts");
+        std::fs::write(&known, "[10.0.0.5]:22 ssh-rsa AAA\n").unwrap();
+        let args = base_ssh_args(&options, &known).unwrap();
+        let text = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("-J ops@10.0.0.1:2222"));
+        assert!(text.contains("HostKeyAlgorithms=+ssh-rsa"));
+        assert!(text.contains("UserKnownHostsFile="));
+    }
+
+    #[test]
+    fn jump_spec_is_parsed() {
+        assert_eq!(
+            jump_parts("ops@10.0.0.1:2222").unwrap(),
+            ("ops".to_string(), "10.0.0.1".to_string(), 2222)
+        );
+        assert_eq!(
+            jump_parts("10.0.0.1").unwrap(),
+            (String::new(), "10.0.0.1".to_string(), 22)
+        );
+        assert_eq!(
+            jump_parts("[::1]:22").unwrap(),
+            (String::new(), "[::1]".to_string(), 22)
+        );
+        assert!(jump_parts("").is_err());
+    }
+
+    #[test]
+    fn deploy_script_verifies_checksum_and_health() {
+        let options = RemoteOptions::parse(&json!({
+            "host": "10.0.0.5",
+            "user": "root",
+            "auth": "agent",
+            "file": "EveJS-261130.2.zip",
+            "version": "261130.2"
+        }))
+        .unwrap();
+        let script = deploy_script(&options);
+        assert!(script.contains(".sha256"));
+        assert!(script.contains("exit 21"));
+        assert!(script.contains("docker info"));
+        assert!(script.contains("docker compose logs --tail 80 server market"));
+        assert!(script.contains("deploy-state.json"));
+        assert!(script.contains("exit 30"));
     }
 }
